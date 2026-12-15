@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebView
@@ -593,26 +594,99 @@ class XbBridge(
                     evaluateScript("app.js") {
                         // app.js deleted __xb_sess during its startup and only
                         // listens for live __xbAuth messages now — replay the
-                        // token the sniffer captured earlier (or nothing, if
-                        // the next XHR capture will deliver it via __xbMain).
-                        replayCapturedToken()
+                        // captured token a few times (see replayCapturedToken).
+                        scheduleTokenReplays()
                     }
                 }
             }
         }, 8000)
     }
 
-    /** Re-delivers the sniffed token to the freshly loaded core (if any). */
+    /**
+     * Re-delivers the captured token to the freshly loaded core. app.js
+     * deletes __xb_sess on startup and only accepts live __xbAuth messages,
+     * and the replay races the core's listener registration, so it runs a
+     * few times (0 s / 4 s / 12 s) and stops once the core reports a token
+     * source (__xbTokenSrc). The replay script also scans web storage
+     * itself (the sniff-time scan ran before login, when nothing was
+     * stored yet), and cookies are harvested natively as a last resort.
+     */
     private fun replayCapturedToken() {
-        val at = capturedAt
-        if (at.isNullOrEmpty()) {
-            Log.i(TAG, "STAGE auth:replay none (no token captured yet)")
-            return
+        if (capturedAt.isNullOrEmpty()) harvestCookieToken()
+        val atLiteral = capturedAt?.let { JSONObject.quote(it) } ?: "null"
+        val rtLiteral = JSONObject.quote(capturedRt)
+        val js = "(function(){try{" +
+            "if(window.__xbTokenSrc)return 'already';" +
+            "var at=" + atLiteral + ",rt=" + rtLiteral + ";" +
+            "if(!at){" +
+            "function scan(s){for(var i=0;i<s.length&&!at;i++){var k=s.key(i),v=s.getItem(k);" +
+            "if(!v||/__xb/.test(k))continue;" +
+            "try{var j=JSON.parse(v);var t=j&&(j.access_token||j.accessToken||j.token);" +
+            "if(t&&String(t).length>20){at=String(t);rt=String(j.refresh_token||j.refreshToken||'');}}catch(e){}" +
+            "if(!at&&/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;}}" +
+            "try{scan(localStorage);}catch(e){}" +
+            "try{if(!at)scan(sessionStorage);}catch(e){}" +
+            "}" +
+            "if(!at)return 'none';" +
+            "window.__xbAuthPostedFor=at;" +
+            "window.postMessage({__xbAuth:1,at:at,rt:rt},'*');" +
+            "return 'sent';" +
+            "}catch(e){return 'err';}})()"
+        evaluate(js) { raw ->
+            Log.i(TAG, "STAGE auth:replay ${parseJsString(raw) ?: "unknown"}")
         }
-        val js = "window.postMessage({__xbAuth:1,at:" + JSONObject.quote(at) +
-            ",rt:" + JSONObject.quote(capturedRt) + "},'*');"
-        evaluate(js)
-        Log.i(TAG, "STAGE auth:replay sent len=${at.length}")
+    }
+
+    private fun scheduleTokenReplays() {
+        replayCapturedToken()
+        mainHandler.postDelayed({ replayCapturedToken() }, 4000)
+        mainHandler.postDelayed({ replayCapturedToken() }, 12000)
+    }
+
+    /**
+     * Last-resort token source: cookies of the game domains. Only cookie
+     * NAMES are logged, never values. A JWT-shaped (or token-named) cookie
+     * value is treated as the access token.
+     */
+    private fun harvestCookieToken() {
+        try {
+            val manager = CookieManager.getInstance()
+            val urls = listOf(
+                "https://www.moviestarplanet2.com/",
+                "https://moviestarplanet2.com/",
+                "https://www.mspapis.com/",
+                "https://mspapis.com/"
+            )
+            val jwt = Regex("^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")
+            var best: String? = null
+            for (url in urls) {
+                val cookie = manager.getCookie(url) ?: continue
+                val names = mutableListOf<String>()
+                for (part in cookie.split(";")) {
+                    val eq = part.indexOf('=')
+                    if (eq <= 0) continue
+                    val name = part.substring(0, eq).trim()
+                    val value = part.substring(eq + 1).trim()
+                    names.add(name)
+                    val tokenNamed = name.contains("token", true) ||
+                        name.contains("auth", true) ||
+                        name.contains("jwt", true) ||
+                        name.contains("access", true)
+                    if (value.length > 40 && (tokenNamed || jwt.matches(value))) {
+                        if (best == null || value.length > best.length) best = value
+                    }
+                }
+                if (names.isNotEmpty()) {
+                    Log.i(TAG, "STAGE auth:cookies $url names=${names.joinToString(",")}")
+                }
+            }
+            if (best != null && best != capturedAt) {
+                capturedAt = best
+                Log.i(TAG, "STAGE auth:captured-from-cookie len=${best.length}")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "cookie harvest failed", e)
+        }
     }
 
     private fun runScripts(scripts: List<String>, index: Int) {

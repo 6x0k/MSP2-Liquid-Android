@@ -335,6 +335,55 @@ class XbBridge(
     // region JavascriptInterface entry point
 
     /**
+     * Cheap sanity filter so bot-protection/analytics values never end up in
+     * the token slot (aws-waf-token is JWT-shaped and was harvested by mistake
+     * before). Values are never logged.
+     */
+    private fun plausibleToken(value: String?): Boolean {
+        val v = value?.trim().orEmpty()
+        if (v.length < 20) return false
+        if (v.contains("awswaf", ignoreCase = true)) return false
+        if (v.any { it.isWhitespace() }) return false
+        return true
+    }
+
+    /**
+     * Central token sink for every channel: the JS auth sniffer, stub.js
+     * window messages and — the important one on Android — the native
+     * `Authorization: Bearer …` header of game API requests, read in
+     * [MainActivity]'s `shouldInterceptRequest`.
+     *
+     * The game does not always issue its auth traffic through the page's
+     * fetch/XHR hooks (Unity can run its networking in another JS realm), so
+     * the native header is the only reliable capture point. The value is
+     * persisted app-privately and never logged.
+     */
+    fun captureToken(at: String?, rt: String?) {
+        val token = at?.trim().orEmpty()
+        if (!plausibleToken(token)) return
+        synchronized(this) {
+            if (token == capturedAt) return
+            capturedAt = token
+            if (!rt.isNullOrEmpty()) capturedRt = rt
+        }
+        try {
+            activity.getSharedPreferences("xb_auth_v2", Context.MODE_PRIVATE)
+                .edit()
+                .putString("at", token)
+                .putString("rt", capturedRt)
+                .apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "persist token failed", e)
+        }
+        Log.i(TAG, "STAGE auth:captured len=${token.length}")
+        // Core not loaded yet (play gate pending): start it so the replay
+        // after app.js has a listener to talk to.
+        mainHandler.post {
+            if (!appInjected && injectedDocId != null) injectApp()
+        }
+    }
+
+    /**
      * Called on Android's JavaBridge thread — never touch the WebView here,
      * always hop to the main thread first.
      */
@@ -353,34 +402,7 @@ class XbBridge(
         when (body.optString("kind")) {
             "inject" -> injectTool(body.optString("docId").ifEmpty { "(native)" })
             "log" -> Log.i(TAG, "JS: " + body.optString("text"))
-            "auth" -> {
-                // Token reported by the auth sniffer. Store it (memory only,
-                // never logged by value) so it can be replayed into the page
-                // right after app.js evaluated — the core deletes __xb_sess
-                // on startup and only accepts live __xbAuth messages.
-                val at = body.optString("at")
-                if (at.length >= 20 && at != capturedAt) {
-                    capturedAt = at
-                    capturedRt = body.optString("rt")
-                    // Persist across restarts (app-private prefs, values never
-                    // logged): a restored-session load may never re-expose the
-                    // token to any sniffable channel, but the core can use the
-                    // still-valid captured one (and its refresh token).
-                    try {
-                        activity.getSharedPreferences("xb_auth_v2", Context.MODE_PRIVATE)
-                            .edit()
-                            .putString("at", at)
-                            .putString("rt", capturedRt)
-                            .apply()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "persist token failed", e)
-                    }
-                    Log.i(TAG, "STAGE auth:captured len=${at.length}")
-                    // The core is not loaded yet (play gate pending) — start it
-                    // now so the replay below has a listener to talk to.
-                    if (!appInjected) injectApp()
-                }
-            }
+            "auth" -> captureToken(body.optString("at"), body.optString("rt"))
             "sendMessage" -> {
                 val msgId = body.optString("id")
                 val msg = body.optJSONObject("msg") ?: JSONObject()
@@ -608,7 +630,8 @@ class XbBridge(
             // restored-session loads may expose no sniffable token at all.
             try {
                 val prefs = activity.getSharedPreferences("xb_auth_v2", Context.MODE_PRIVATE)
-                capturedAt = prefs.getString("at", null)
+                val stored = prefs.getString("at", null)
+                capturedAt = if (plausibleToken(stored)) stored else null
                 capturedRt = prefs.getString("rt", "") ?: ""
             } catch (e: Exception) {
                 capturedAt = null
@@ -783,7 +806,7 @@ class XbBridge(
             "try{scan(localStorage,'ls');}catch(e){}" +
             "try{scan(sessionStorage,'ss');}catch(e){}" +
             "function pick(pred){for(var i=0;i<cands.length;i++)if(pred(cands[i]))return cands[i];return null;}" +
-            "var chosen=pick(function(c){return c.jwt&&c.id&&c.expOk;})||pick(function(c){return c.jwt&&c.id;})||pick(function(c){return c.jwt;})||cands[0]||null;" +
+            "var chosen=pick(function(c){return c.jwt&&c.id&&c.expOk;})||pick(function(c){return c.jwt&&c.id;})||pick(function(c){return c.jwt;});" +
             "try{npay({kind:'log',text:'AUTHCANDS '+cands.map(function(c){return c.src+'|len'+c.t.length+'|jwt='+c.jwt+'|id='+c.id+'|expOk='+c.expOk+'|claims=['+c.claims+']';}).join(' ; ')});}catch(e){}" +
             "if(!chosen){" +
             "try{npay({kind:'log',text:'STORAGE ls=['+Object.keys(localStorage).join(',')+'] ss=['+Object.keys(sessionStorage).join(',')+']'});}catch(e){}" +

@@ -302,13 +302,46 @@ class MainActivity : Activity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                // Visibility for the auth flow: which endpoint does the game
-                // actually call? Only auth-ish URLs, only host+path, never
-                // headers, bodies or query values.
-                if (injectEnabled) {
-                    val u = request?.url?.toString()
-                    if (!u.isNullOrEmpty() && AUTH_URL_RE.containsMatchIn(u)) {
-                        Log.i(TAG, "net ${request.method} ${u.substringBefore('?').take(160)}")
+                // The one place where Android can see the game's auth traffic
+                // even when it is issued from a JS realm our page hooks do not
+                // cover (Unity networking): WebView hands us the request
+                // headers here. Grab the Bearer token and hand it to the
+                // bridge — that is what finally makes the panel LIVE.
+                if (injectEnabled && request != null) {
+                    val u = request.url?.toString().orEmpty()
+                    // Only API/auth traffic can carry a Bearer token — skip the
+                    // header lookup for images, wasm, fonts, etc.
+                    val apiCall = u.contains("mspapis.com", ignoreCase = true) ||
+                        (u.isNotEmpty() && AUTH_URL_RE.containsMatchIn(u))
+                    val headers = if (apiCall) {
+                        try {
+                            request.requestHeaders
+                        } catch (e: Exception) {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    val auth = headers?.let { h ->
+                        h["Authorization"] ?: h["authorization"] ?: h.entries
+                            .firstOrNull { it.key.equals("authorization", true) }?.value
+                    }
+                    val bearer = auth
+                        ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+                        ?.substring(7)
+                        ?.trim()
+                    if (!bearer.isNullOrEmpty() && bearer.length >= 20) {
+                        bridge.captureToken(bearer, "")
+                    }
+                    // Visibility for the auth flow: which endpoint does the
+                    // game call? Only auth-ish URLs, only host+path, never
+                    // query values or header contents.
+                    if (u.isNotEmpty() && AUTH_URL_RE.containsMatchIn(u)) {
+                        Log.i(
+                            TAG,
+                            "net ${request.method} ${u.substringBefore('?').take(160)} " +
+                                "bearer=${if (bearer.isNullOrEmpty()) "no" else "yes"}"
+                        )
                     }
                 }
                 return null

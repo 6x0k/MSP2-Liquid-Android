@@ -1,0 +1,529 @@
+package com.six0k.space
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.util.Log
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+/**
+ * Native side of the chrome.* bridge inside the MSP2 web view.
+ *
+ * Mirrors ios-tweak/XbTweakBridge.m (and therefore the handlers of bg.js):
+ *   xb:boot, xb:pack, xb:catalog, xb:home, xb:prefetch, xb:input,
+ *   xb:injectMain, xb-clipboard-write, xbAgSchedule, xbAgClear
+ *
+ * JS reaches this object through `window.XbAndroidBridge` (a
+ * JavascriptInterface). bridge.js talks to
+ * `window.webkit.messageHandlers.xbBridge`, so a tiny shim installed at
+ * document start forwards that object to this interface — the web scripts
+ * themselves stay byte-identical to the iOS/extension builds.
+ *
+ * Message flow:
+ *   JS -> native:  XbAndroidBridge.postMessage(JSON {kind, id, msg/docId/text})
+ *   native -> JS:  window.__xbBridgeResolve(id, result)
+ *                  window.__xbBridgeDispatch(event)
+ */
+class XbBridge(
+    private val activity: Activity,
+    private val webView: WebView
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val jsonCache = mutableMapOf<String, Any>()
+    private val textCache = mutableMapOf<String, String>()
+
+    /** Set by MainActivity when WebViewCompat document-start is available. */
+    @Volatile
+    var documentStartAvailable: Boolean = true
+
+    @Volatile
+    private var injectedDocId: String? = null
+
+    private var wakeRunnable: Runnable? = null
+
+    @Volatile
+    private var messageCount: Int = 0
+
+    // region Script assets
+
+    private fun assetText(name: String): String {
+        synchronized(textCache) {
+            textCache[name]?.let { return it }
+            val text = activity.assets.open("xbtweak/$name").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            textCache[name] = text
+            return text
+        }
+    }
+
+    private fun assetBytes(name: String): ByteArray {
+        return activity.assets.open("xbtweak/$name").use { it.readBytes() }
+    }
+
+    /** Host gate: only run the script on moviestarplanet2.com (like iOS). */
+    private fun hostGated(source: String): String {
+        return "(function(){try{" +
+            "var h=String(location.hostname||'').toLowerCase();" +
+            "if(!(h==='moviestarplanet2.com'||/\\.moviestarplanet2\\.com$/.test(h)))return;" +
+            "}catch(e){return;}\n" + source + "\n})();"
+    }
+
+    fun documentStartScript(): String {
+        // Android shim: make `window.webkit.messageHandlers.xbBridge` exist
+        // and forward to the JavascriptInterface.
+        val shim = """
+            (function(){try{
+            var w=window.webkit||(window.webkit={});
+            if(!w.messageHandlers)w.messageHandlers={};
+            if(!w.messageHandlers.xbBridge){
+              w.messageHandlers.xbBridge={postMessage:function(p){
+                try{window.XbAndroidBridge.postMessage(JSON.stringify(p));}catch(e){}
+              }};
+            }
+            }catch(e){}})();
+        """.trimIndent()
+
+        // Report uncaught page errors to logcat (same trap as on iOS).
+        val errorTrap = """
+            (function(){
+            if(window.__xbErrTrap)return;window.__xbErrTrap=1;
+            function send(m){try{window.webkit.messageHandlers.xbBridge.postMessage({kind:'log',text:m});}catch(e){}}
+            window.addEventListener('error',function(e){
+              send('JS-ERROR '+(e&&e.message||'?')+' @'+(e&&e.filename||'')+':'+(e&&e.lineno||0));});
+            window.addEventListener('unhandledrejection',function(e){
+              var r=e&&e.reason;
+              send('JS-REJECT '+(r&&r.message?r.message:String(r)));});
+            })();
+        """.trimIndent()
+
+        return listOf(
+            hostGated(errorTrap),
+            hostGated(shim),
+            hostGated(assetText("bridge.js")),
+            // xbhook.js gates itself (host check + inject request).
+            assetText("xbhook.js"),
+            hostGated(assetText("seed.js")),
+            hostGated(assetText("stub.js"))
+        ).joinToString("\n")
+    }
+
+    /**
+     * Fallback for WebView providers without document-start support: run the
+     * same bundle late (onPageStarted). stub.js may then miss the very first
+     * token response, but boot.js re-requests the heavy core on the play
+     * gate / auth message, and outbound Bearer capture still works.
+     */
+    fun injectDocumentStartFallback(url: String?) {
+        if (documentStartAvailable) return
+        if (!hostIsMsp(url)) return
+        evaluate(documentStartScript())
+    }
+
+    fun hostIsMsp(url: String?): Boolean {
+        if (url.isNullOrEmpty()) return false
+        val host = try {
+            Uri.parse(url).host?.lowercase(Locale.US)
+        } catch (e: Exception) {
+            null
+        } ?: return false
+        val h = host.trimEnd('.')
+        return h == "moviestarplanet2.com" || h.endsWith(".moviestarplanet2.com")
+    }
+
+    // endregion
+
+    // region JS plumbing
+
+    private fun evaluate(js: String, callback: ValueCallback<String>? = null) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            webView.evaluateJavascript(js, callback)
+        } else {
+            mainHandler.post { webView.evaluateJavascript(js, callback) }
+        }
+    }
+
+    private fun resolve(msgId: String?, reply: JSONObject) {
+        if (msgId.isNullOrEmpty()) return
+        try {
+            val payload = reply.toString()
+            val js = "window.__xbBridgeResolve(" +
+                JSONObject.quote(msgId) + ", JSON.parse(" + JSONObject.quote(payload) + "));"
+            evaluate(js)
+        } catch (e: Exception) {
+            // Never let a reply break the page; JS will time out instead.
+            Log.e(TAG, "resolve($msgId) failed", e)
+        }
+    }
+
+    private fun pushEvent(event: JSONObject) {
+        try {
+            val js = "window.__xbBridgeDispatch(JSON.parse(" + JSONObject.quote(event.toString()) + "));"
+            evaluate(js)
+        } catch (e: Exception) {
+            Log.e(TAG, "pushEvent failed", e)
+        }
+    }
+
+    // endregion
+
+    // region JavascriptInterface entry point
+
+    /**
+     * Called on Android's JavaBridge thread — never touch the WebView here,
+     * always hop to the main thread first.
+     */
+    @JavascriptInterface
+    fun postMessage(payloadJson: String) {
+        val body = try {
+            JSONObject(payloadJson)
+        } catch (e: Exception) {
+            Log.e(TAG, "bad bridge payload: $payloadJson", e)
+            return
+        }
+        mainHandler.post { handleEnvelope(body) }
+    }
+
+    private fun handleEnvelope(body: JSONObject) {
+        when (body.optString("kind")) {
+            "inject" -> injectTool(body.optString("docId").ifEmpty { "(native)" })
+            "log" -> Log.i(TAG, "JS: " + body.optString("text"))
+            "sendMessage" -> {
+                val msgId = body.optString("id")
+                val msg = body.optJSONObject("msg") ?: JSONObject()
+                val type = msg.optString("type")
+                synchronized(this) {
+                    messageCount += 1
+                    if (messageCount <= 60) Log.i(TAG, "STAGE bridge:msg #$messageCount $type")
+                }
+                val reply = { result: JSONObject -> resolve(msgId, result) }
+                try {
+                    handleMessage(msg, reply)
+                } catch (e: Exception) {
+                    // A bridge handler must never take the app down.
+                    Log.e(TAG, "bridge handler $type threw", e)
+                    try {
+                        reply(JSONObject().put("ok", false).put("error", "exception"))
+                    } catch (nested: Exception) {
+                        Log.e(TAG, "error reply failed", nested)
+                    }
+                }
+            }
+        }
+    }
+
+    // endregion
+
+    // region Message router (mirrors bg.js / XbTweakBridge.m)
+
+    private fun handleMessage(msg: JSONObject, reply: (JSONObject) -> Unit) {
+        when (msg.optString("type")) {
+            "xb:boot" -> reply(
+                JSONObject()
+                    .put("ok", true)
+                    .put("homes", JSONArray())
+                    .put("questions", JSONObject())
+                    .put("emojis", JSONObject.NULL)
+                    .put("deferred", true)
+            )
+
+            "xb:pack" -> {
+                val d3 = jsonAny("d3.json")
+                if (d3 is JSONObject) reply(JSONObject().put("ok", true).put("emojis", d3))
+                else reply(JSONObject().put("ok", false).put("error", "emojis-not-found"))
+            }
+
+            "xb:catalog" -> {
+                val d2 = jsonAny("d2.json")
+                reply(
+                    JSONObject()
+                        .put("ok", true)
+                        .put("homes", homesLight())
+                        .put("questions", if (d2 is JSONObject) d2 else JSONObject())
+                )
+            }
+
+            "xb:home" -> {
+                val home = homeFullByName(msg.opt("name"))
+                if (home != null && home.optString("bson_data").isNotEmpty()) {
+                    reply(JSONObject().put("ok", true).put("home", home))
+                } else {
+                    reply(JSONObject().put("ok", false).put("error", "home-not-found"))
+                }
+            }
+
+            "xb:prefetch" -> {
+                val packs = msg.optJSONArray("packs") ?: JSONArray().put("d1").put("d2")
+                for (i in 0 until packs.length()) {
+                    val key = packs.optString(i).lowercase(Locale.US)
+                    when (key) {
+                        "d1", "homes" -> jsonAny("d1.json")
+                        "d2", "questions" -> jsonAny("d2.json")
+                        "d3", "emojis" -> jsonAny("d3.json")
+                    }
+                }
+                reply(JSONObject().put("ok", true))
+            }
+
+            "xb-clipboard-write" -> {
+                val text = msg.optString("text")
+                if (text.isEmpty()) {
+                    reply(JSONObject().put("ok", false))
+                } else {
+                    val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("xb", text))
+                    reply(JSONObject().put("ok", true))
+                }
+            }
+
+            "xbAgSchedule" -> {
+                val whenMs = msg.optDouble("when", 0.0)
+                val nowMs = System.currentTimeMillis().toDouble()
+                val seconds = if (whenMs > nowMs + 300.0) (whenMs - nowMs) / 1000.0 else 0.8
+                scheduleWakeAfter(seconds)
+                reply(JSONObject().put("ok", true))
+            }
+
+            "xbAgClear" -> {
+                cancelWake()
+                reply(JSONObject().put("ok", true))
+            }
+
+            "xb:injectMain" -> {
+                injectTool("(native)")
+                reply(JSONObject().put("ok", true).put("via", "android"))
+            }
+
+            "xb:input" -> handleInput(msg, reply)
+
+            else -> reply(JSONObject().put("ok", false).put("error", "unsupported"))
+        }
+    }
+
+    private fun handleInput(msg: JSONObject, reply: (JSONObject) -> Unit) {
+        when (msg.optString("op")) {
+            "click" -> {
+                val x = msg.optDouble("x", 0.0)
+                val y = msg.optDouble("y", 0.0)
+                val js = String.format(
+                    Locale.US,
+                    "(function(){try{" +
+                        "var el=document.elementFromPoint(%f,%f);if(!el)return false;" +
+                        "var o={bubbles:true,cancelable:true,clientX:%f,clientY:%f,view:window};" +
+                        "['mousedown','mouseup','click'].forEach(function(t){" +
+                        "try{el.dispatchEvent(new MouseEvent(t,o));}catch(e){}" +
+                        "});" +
+                        "return true;}catch(e){return false;}})()",
+                    x, y, x, y
+                )
+                evaluate(js) { reply(JSONObject().put("ok", true).put("via", "js")) }
+            }
+
+            "attach", "detach" -> reply(JSONObject().put("ok", true).put("via", "none"))
+
+            else -> reply(JSONObject().put("ok", false).put("error", "unsupported-op"))
+        }
+    }
+
+    private fun scheduleWakeAfter(seconds: Double) {
+        cancelWake()
+        val runnable = Runnable {
+            wakeRunnable = null
+            pushEvent(JSONObject().put("type", "xbAgWake"))
+        }
+        wakeRunnable = runnable
+        mainHandler.postDelayed(runnable, (seconds.coerceAtLeast(0.05) * 1000).toLong())
+    }
+
+    private fun cancelWake() {
+        wakeRunnable?.let { mainHandler.removeCallbacks(it) }
+        wakeRunnable = null
+    }
+
+    // endregion
+
+    // region Data packs
+
+    private fun jsonAny(filename: String): Any? {
+        synchronized(jsonCache) {
+            jsonCache[filename]?.let { return it }
+            val text = try {
+                assetText(filename)
+            } catch (e: Exception) {
+                Log.e(TAG, "cannot read asset $filename", e)
+                return null
+            }
+            val parsed: Any = try {
+                val trimmed = text.trimStart()
+                if (trimmed.startsWith("[")) JSONArray(text) else JSONObject(text)
+            } catch (e: Exception) {
+                Log.e(TAG, "invalid JSON in $filename", e)
+                return null
+            }
+            jsonCache[filename] = parsed
+            return parsed
+        }
+    }
+
+    private fun homesLight(): JSONArray {
+        val out = JSONArray()
+        val d1 = jsonAny("d1.json") as? JSONArray ?: return out
+        for (i in 0 until d1.length()) {
+            val home = d1.optJSONObject(i) ?: continue
+            val bson = home.optString("bson_data")
+            out.put(
+                JSONObject()
+                    .put("name", home.optString("name"))
+                    .put("bundled", true)
+                    .put("hasBson", bson.isNotEmpty())
+                    .put("hasImg", home.optString("img").isNotEmpty())
+                    .put("img", "")
+            )
+        }
+        return out
+    }
+
+    private fun homeFullByName(nameObject: Any?): JSONObject? {
+        val key = (nameObject as? String)?.trim() ?: return null
+        if (key.isEmpty()) return null
+        val d1 = jsonAny("d1.json") as? JSONArray ?: return null
+        for (i in 0 until d1.length()) {
+            val home = d1.optJSONObject(i) ?: continue
+            if (home.optString("name") == key) {
+                return JSONObject()
+                    .put("name", home.optString("name"))
+                    .put("img", if (home.opt("img") is String) home.optString("img") else "")
+                    .put("bson_data", if (home.opt("bson_data") is String) home.optString("bson_data") else "")
+                    .put("bundled", true)
+            }
+        }
+        return null
+    }
+
+    // endregion
+
+    // region Injection
+
+    fun injectTool(docId: String) {
+        val documentKey = docId.ifEmpty { "(native)" }
+        synchronized(this) {
+            if (injectedDocId == documentKey) return
+            injectedDocId = documentKey
+        }
+
+        val appSource = try {
+            assetText("app.js")
+        } catch (e: Exception) {
+            Log.e(TAG, "app.js missing — cannot inject tool", e)
+            synchronized(this) { injectedDocId = null }
+            return
+        }
+
+        // Which app.js is this? The new design carries the
+        // xb-ios-transparent-head marker (patched into the shipped app.js).
+        val newDesign = appSource.contains("xb-ios-transparent-head") ||
+            appSource.contains(".xb-fab-ring")
+        Log.i(
+            TAG,
+            "STAGE js:app ${appSource.toByteArray(Charsets.UTF_8).size} bytes, " +
+                "design=${if (newDesign) "NEW" else "OLD"}"
+        )
+        Log.i(TAG, "injecting tool (document $documentKey)")
+
+        // Seed the default panel background first: app.js reads it
+        // synchronously (xbLoadPanelBgSync) while building the panel.
+        seedDefaultPanelBackground {
+            runScripts(listOf("boot.js", "app.js"), 0)
+        }
+    }
+
+    private fun runScripts(scripts: List<String>, index: Int) {
+        if (index >= scripts.size) {
+            Log.i(TAG, "STAGE inject:done tool injection finished")
+            return
+        }
+        val name = scripts[index]
+        val source = try {
+            assetText(name)
+        } catch (e: Exception) {
+            Log.e(TAG, "$name missing, skipping", e)
+            runScripts(scripts, index + 1)
+            return
+        }
+        evaluate(source) { _ ->
+            Log.i(TAG, "STAGE js $name ok (${source.length} chars)")
+            runScripts(scripts, index + 1)
+        }
+    }
+
+    /**
+     * Seeds the bundled xmas-card-bg.jpg as the panel background — but only
+     * when the user has not picked a background of their own yet, and only
+     * once (the __xb_default_bg_seeded_v1 flag stays set even if the user
+     * later removes the background in the tool settings).
+     */
+    private fun seedDefaultPanelBackground(completion: () -> Unit) {
+        val probe = "(function(){try{" +
+            "if(localStorage.getItem('__xb_default_bg_seeded_v1'))return 'done';" +
+            "if(localStorage.getItem('_xb_panel_bg_v1'))return 'done';" +
+            "try{var p=JSON.parse(localStorage.getItem('_xb_prefs_v1')||'{}');" +
+            "if(p&&p.pbg)return 'done';}catch(e){}" +
+            "return 'seed';}catch(e){return 'done';}})()"
+
+        evaluate(probe) { raw ->
+            val result = parseJsString(raw)
+            if (result != "seed") {
+                completion()
+                return@evaluate
+            }
+            val image = try {
+                assetBytes("xmas-card-bg.jpg")
+            } catch (e: Exception) {
+                Log.e(TAG, "xmas-card-bg.jpg missing — skipping default panel background", e)
+                completion()
+                return@evaluate
+            }
+            val base64 = Base64.encodeToString(image, Base64.NO_WRAP)
+            val js = "(function(){try{" +
+                "var bg={kind:'bundled',name:'xmas-card-bg.jpg'," +
+                "src:'data:image/jpeg;base64," + base64 + "'};" +
+                "window.__xbPanelBg=bg;" +
+                "try{localStorage.setItem('_xb_panel_bg_v1',JSON.stringify(bg));}catch(e){}" +
+                "try{localStorage.setItem('__xb_default_bg_seeded_v1','1');}catch(e){}" +
+                "}catch(e){}})();"
+            evaluate(js) { _ ->
+                Log.i(TAG, "STAGE bg:seeded xmas-card-bg.jpg set as default panel background")
+                completion()
+            }
+        }
+    }
+
+    private fun parseJsString(raw: String?): String? {
+        if (raw == null) return null
+        return try {
+            org.json.JSONTokener(raw).nextValue() as? String
+        } catch (e: Exception) {
+            // evaluateJavascript returns the JSON-encoded result; fall back to
+            // a plain trim of surrounding quotes.
+            raw.trim().trim('"')
+        }
+    }
+
+    // endregion
+
+    companion object {
+        private const val TAG = "XbBridge"
+
+        /** Name under which this object is exposed to JavaScript. */
+        const val BRIDGE_NAME = "XbAndroidBridge"
+    }
+}

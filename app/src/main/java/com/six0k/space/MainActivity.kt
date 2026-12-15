@@ -322,6 +322,7 @@ class MainActivity : Activity() {
                 )
             )
             bridge.documentStartAvailable = true
+            Log.i(TAG, "document-start JS registered")
         } catch (e: Exception) {
             bridge.documentStartAvailable = false
             Log.i(TAG, "document-start JS failed ($e), using fallback injection")

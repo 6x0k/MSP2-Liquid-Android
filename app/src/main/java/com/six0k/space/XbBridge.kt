@@ -106,6 +106,12 @@ class XbBridge(
             })();
         """.trimIndent()
 
+        // Ping at the end: if this shows up in logcat ("JS: DOCSTART ok"),
+        // the document-start bundle really ran. Absence = fallback territory.
+        val ping =
+            "(function(){try{window.webkit.messageHandlers.xbBridge.postMessage(" +
+                "{kind:'log',text:'DOCSTART ok'});}catch(e){}})();"
+
         return listOf(
             hostGated(errorTrap),
             hostGated(shim),
@@ -113,19 +119,23 @@ class XbBridge(
             // xbhook.js gates itself (host check + inject request).
             assetText("xbhook.js"),
             hostGated(assetText("seed.js")),
-            hostGated(assetText("stub.js"))
+            hostGated(assetText("stub.js")),
+            hostGated(ping)
         ).joinToString("\n")
     }
 
     /**
-     * Fallback for WebView providers without document-start support: run the
-     * same bundle late (onPageStarted). stub.js may then miss the very first
-     * token response, but boot.js re-requests the heavy core on the play
-     * gate / auth message, and outbound Bearer capture still works.
+     * Always (re-)evaluates the document-start bundle on page start. When
+     * document-start worked, every script's guard (window.__xbBridgeShim,
+     * __xbTweakHost, __xbStub, __xbErrTrap) makes this a no-op. When it did
+     * not run (unsupported provider, missed registration), this is what
+     * installs bridge + xbhook + stub early enough to capture the session
+     * token — without it the panel stays OFFLINE. The bundle is tiny
+     * (~10 KB), so the extra evaluate per navigation is harmless.
      */
     fun injectDocumentStartFallback(url: String?) {
-        if (documentStartAvailable) return
         if (!hostIsMsp(url)) return
+        Log.i(TAG, "onPageStarted bundle evaluated for $url (docStartAvailable=$documentStartAvailable)")
         evaluate(documentStartScript())
     }
 
@@ -442,7 +452,11 @@ class XbBridge(
         // Seed the default panel background first: app.js reads it
         // synchronously (xbLoadPanelBgSync) while building the panel.
         seedDefaultPanelBackground {
-            runScripts(listOf("boot.js", "app.js"), 0)
+            // Same order as on iOS: seed/stub are re-evaluated here (their
+            // guards make this a no-op when document-start already ran them,
+            // and a rescue when it did not — stub must be in place before
+            // boot/app so the auth token is captured and forwarded).
+            runScripts(listOf("seed.js", "stub.js", "boot.js", "app.js"), 0)
         }
     }
 

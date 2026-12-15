@@ -54,6 +54,9 @@ class MainActivity : Activity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var documentStartHandler: ScriptHandler? = null
 
+    /** Debug A/B switch: --ez noinject true loads MSP2 completely plain. */
+    private var injectEnabled: Boolean = true
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -106,6 +109,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+
+        injectEnabled = intent?.getBooleanExtra(EXTRA_NOINJECT, false) != true
 
         bridge = XbBridge(this, webView)
 
@@ -279,7 +284,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 errorLayout.visibility = View.GONE
-                bridge.injectDocumentStartFallback(url)
+                if (injectEnabled) bridge.injectDocumentStartFallback(url)
             }
 
             override fun onReceivedError(
@@ -308,6 +313,10 @@ class MainActivity : Activity() {
      * to injecting the same bundle in onPageStarted.
      */
     private fun registerDocumentStartScripts() {
+        if (!injectEnabled) {
+            Log.i(TAG, "injection disabled via noinject extra — loading plain MSP2")
+            return
+        }
         webView.addJavascriptInterface(bridge, XbBridge.BRIDGE_NAME)
         try {
             // androidx.webkit 1.12 returns a ScriptHandler (not Boolean);
@@ -412,6 +421,7 @@ class MainActivity : Activity() {
         private const val TAG = "XbMain"
         private const val HOME_URL = "https://www.moviestarplanet2.com/"
         private const val EXTRA_URL = "url"
+        private const val EXTRA_NOINJECT = "noinject"
         private const val REQUEST_FILE_CHOOSER = 1001
 
         // Desktop Chrome UA: MSP2 then serves the full web client (where the

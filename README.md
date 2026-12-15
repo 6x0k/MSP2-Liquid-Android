@@ -2,7 +2,7 @@
   <img src="githubimage.png" alt="MSP2 LIQUID" width="920">
 </p>
 
-<h1 align="center">MSP2 LIQUID ANDROID</h1>
+<h1 align="center">MSP2 LIQUID</h1>
 
 <p align="center">
   <strong>Profile tools, pets, homes, quests, bots, signatures, fake shop items, online presence, live chat helpers and event collectors — everything in one Android app for MovieStarPlanet 2.</strong>
@@ -120,12 +120,11 @@
 
 **Requirements:** Android 8.0 (API 26) or newer. A **64-bit** system image/device is strongly recommended — the MSP2 web client is a heavy Unity WebGL app.
 
-1. Download `6x0k.apk` from the latest Releases, or build it yourself (see [Building from source](#-building-from-source)).
+1. Download `app-debug.apk` from the latest **Build Android APK** workflow run (GitHub Actions → Artifacts → `6x0k-space-android-debug`), or build it yourself (see [Building from source](#-building-from-source)).
 2. Copy the APK to your device/emulator and open it. Allow installation from unknown sources for your file manager/browser when prompted.
    - Emulator/BlueStacks: simply drag & drop the APK onto the emulator window.
 3. Open **6x0k Space** and log in to MovieStarPlanet 2 in the web view as usual.
 4. Wait until the plaza/game world is fully loaded — the tool panel connects automatically a few seconds after login (see [Usage](#-usage)).
-5. a few attempts might be needed
 
 > The debug APK is signed with the Android debug key: installable as-is, but treat it as a personal build. See [Building from source](#-building-from-source) for release signing notes.
 

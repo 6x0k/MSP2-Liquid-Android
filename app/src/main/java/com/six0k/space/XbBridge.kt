@@ -141,6 +141,7 @@ class XbBridge(
               if(!v||/__xb/.test(k))continue;
               try{dig(JSON.parse(v),0);}catch(e){}
               if(!found&&/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
+              if(!found&&/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\s\"'{}]/.test(v))found=v;
             }
           }
           scan(localStorage);if(!found)scan(sessionStorage);
@@ -313,6 +314,19 @@ class XbBridge(
                 if (at.length >= 20 && at != capturedAt) {
                     capturedAt = at
                     capturedRt = body.optString("rt")
+                    // Persist across restarts (app-private prefs, values never
+                    // logged): a restored-session load may never re-expose the
+                    // token to any sniffable channel, but the core can use the
+                    // still-valid captured one (and its refresh token).
+                    try {
+                        activity.getSharedPreferences("xb_auth", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("at", at)
+                            .putString("rt", capturedRt)
+                            .apply()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "persist token failed", e)
+                    }
                     Log.i(TAG, "STAGE auth:captured len=${at.length}")
                 }
             }
@@ -539,8 +553,16 @@ class XbBridge(
             if (injectedDocId == documentKey) return
             injectedDocId = documentKey
             appInjected = false
-            capturedAt = null
-            capturedRt = ""
+            // Preload the persisted token from an earlier capture (if any):
+            // restored-session loads may expose no sniffable token at all.
+            try {
+                val prefs = activity.getSharedPreferences("xb_auth", Context.MODE_PRIVATE)
+                capturedAt = prefs.getString("at", null)
+                capturedRt = prefs.getString("rt", "") ?: ""
+            } catch (e: Exception) {
+                capturedAt = null
+                capturedRt = ""
+            }
         }
         appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         appFallbackRunnable = null
@@ -635,9 +657,14 @@ class XbBridge(
         if (capturedAt.isNullOrEmpty()) harvestCookieToken()
         val atLiteral = capturedAt?.let { JSONObject.quote(it) } ?: "null"
         val rtLiteral = JSONObject.quote(capturedRt)
+        // Synchronous part: deep web-storage scan (JSON digging + JWT-shaped
+        // or token-named raw values), then the native literal as fallback.
+        // If still nothing: log the storage/IDB key names (diagnostics) and
+        // harvest IndexedDB asynchronously (bounded), posting __xbAuth and
+        // reporting back to native as soon as a candidate shows up.
         val js = "(function(){try{" +
             "var at=null,rt='';" +
-            "if(!at){" +
+            "function npay(m){try{window.webkit.messageHandlers.xbBridge.postMessage(m);}catch(e){}}" +
             "function dig(v,depth){" +
             "if(!v||depth>3||at)return;" +
             "if(typeof v==='string'){" +
@@ -654,12 +681,52 @@ class XbBridge(
             "function scan(s){for(var i=0;i<s.length&&!at;i++){var k=s.key(i),v=s.getItem(k);" +
             "if(!v||/__xb/.test(k))continue;" +
             "try{dig(JSON.parse(v),0);}catch(e){}" +
-            "if(!at&&/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;}}" +
+            "if(!at&&/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;" +
+            "if(!at&&/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\\s\"'{}]/.test(v))at=v;}}" +
             "try{scan(localStorage);}catch(e){}" +
             "try{if(!at)scan(sessionStorage);}catch(e){}" +
             "if(!at){at=" + atLiteral + ";rt=" + rtLiteral + ";}" +
+            "if(!at){" +
+            "try{npay({kind:'log',text:'STORAGE ls=['+Object.keys(localStorage).join(',')+'] ss=['+Object.keys(sessionStorage).join(',')+']'});}catch(e){}" +
+            "try{" +
+            "if(window.indexedDB&&indexedDB.databases){" +
+            "indexedDB.databases().then(function(dbs){" +
+            "npay({kind:'log',text:'IDB dbs=['+(dbs||[]).map(function(d){return d.name;}).join(',')+']'});" +
+            "(dbs||[]).forEach(function(di){" +
+            "try{" +
+            "var rq=indexedDB.open(di.name);" +
+            "rq.onerror=function(){};" +
+            "rq.onsuccess=function(){" +
+            "var db=rq.result;var stores=[];" +
+            "try{stores=Array.prototype.slice.call(db.objectStoreNames);}catch(e){}" +
+            "var todo=stores.filter(function(n){return /auth|session|token|user|profile|login|player|unity/i.test(n);});" +
+            "if(!todo.length&&stores.length<=3)todo=stores;" +
+            "todo.forEach(function(sn){" +
+            "try{" +
+            "var tx=db.transaction(sn,'readonly');" +
+            "var cur=tx.objectStore(sn).openCursor();var cnt=0;" +
+            "cur.onsuccess=function(ev){" +
+            "var c=ev.target.result;if(!c||cnt++>200)return;" +
+            "dig(c.value,0);" +
+            "if(at){" +
+            "npay({kind:'auth',at:at,rt:rt});" +
+            "window.__xbAuthPostedFor=at;" +
+            "window.postMessage({__xbAuth:1,at:at,rt:rt},'*');" +
+            "npay({kind:'log',text:'IDB token found in '+sn});" +
             "}" +
-            "if(!at)return 'none';" +
+            "try{c.continue();}catch(e){}" +
+            "};" +
+            "cur.onerror=function(){};" +
+            "}catch(e){}" +
+            "});" +
+            "};" +
+            "}catch(e){}" +
+            "});" +
+            "}).catch(function(){});" +
+            "}" +
+            "}catch(e){}" +
+            "return 'none-idb';" +
+            "}" +
             "window.__xbAuthPostedFor=at;" +
             "window.postMessage({__xbAuth:1,at:at,rt:rt},'*');" +
             "return 'sent';" +

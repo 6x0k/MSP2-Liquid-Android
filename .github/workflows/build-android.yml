@@ -1,0 +1,133 @@
+name: Build Android APK
+
+# Builds the 6x0k Space standalone Android app (Kotlin + WebView) that loads
+# the MSP2 web client and injects the tool (same JS stack as the extension
+# and the iOS tweak). The runner is a Linux build host — the artifact is an
+# Android APK, nothing here runs on the host.
+#
+# The Gradle wrapper is generated in CI (no wrapper jar in the repo), then
+# :app:assembleDebug produces a debug-signed, directly installable APK.
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: android (debug apk)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate Android project
+        shell: bash
+        run: |
+          if [ -f android/settings.gradle.kts ]; then
+            dir=android
+          elif [ -f settings.gradle.kts ]; then
+            dir=.
+          else
+            echo "::error::No Android project found (expected android/settings.gradle.kts or ./settings.gradle.kts)"
+            ls -la
+            exit 1
+          fi
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "project: $dir"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9 (for wrapper generation)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # NOTE: do not use android-actions/setup-android@v3 here — it tries to
+      # install the long-removed SDK package "tools" with current
+      # cmdline-tools and fails ("Failed to find package 'tools'"). The
+      # Ubuntu runners ship the Android SDK preinstalled at
+      # /usr/local/lib/android/sdk; set it up manually instead.
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          echo "using sdkmanager: $SDKMANAGER"
+          # || true is required: with pipefail, `yes` dies with SIGPIPE (141)
+          # once sdkmanager exits, which would otherwise fail the whole step.
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
+          "$SDKMANAGER" --list_installed | grep -E "platforms;android-35|build-tools;35" || true
+
+      - name: Generate wrapper and build debug APK
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle wrapper --gradle-version 8.9 --distribution-type bin
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+
+      - name: Collect and verify APK
+        shell: bash
+        run: |
+          APK=$(find "$PROJECT_DIR/app/build/outputs" -name 'app-debug.apk' -type f | head -n 1)
+          [ -n "$APK" ] || APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::app-debug.apk was not built"
+            find "$PROJECT_DIR" -name '*.apk' -type f || true
+            exit 1
+          fi
+
+          echo "== apk =="
+          ls -la "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | head -n 5
+
+          echo "== bundled JS assets =="
+          unzip -l "$APK" | grep -E 'assets/xbtweak/(app|boot|stub|seed|bridge|xbhook)\.js|assets/xbtweak/d[123]\.json'
+          APP_JS_SIZE=$(unzip -l "$APK" | awk '/assets\/xbtweak\/app\.js/ {print $1}')
+          echo "app.js in APK: ${APP_JS_SIZE} bytes"
+          if [ -z "$APP_JS_SIZE" ] || [ "$APP_JS_SIZE" -lt 1000000 ]; then
+            echo "::error::app.js missing or suspiciously small in APK"
+            exit 1
+          fi
+
+          {
+            echo "## Android APK"
+            echo "- app.js bundled: ${APP_JS_SIZE} bytes"
+            echo "- install: copy app-debug.apk to the device and allow 'install via unknown sources' for your file manager"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6x0k-space-android-debug
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

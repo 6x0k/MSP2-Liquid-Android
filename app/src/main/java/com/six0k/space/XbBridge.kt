@@ -50,7 +50,12 @@ class XbBridge(
     @Volatile
     private var injectedDocId: String? = null
 
+    /** True once app.js was handed to the page for the current document. */
+    @Volatile
+    private var appInjected: Boolean = false
+
     private var wakeRunnable: Runnable? = null
+    private var appFallbackRunnable: Runnable? = null
 
     /**
      * Android-only auth capture (not part of the shared web scripts):
@@ -360,7 +365,8 @@ class XbBridge(
             }
 
             "xb:injectMain" -> {
-                injectTool("(native)")
+                // boot.js play/auth gate fired: now (and only now) app.js.
+                injectApp()
                 reply(JSONObject().put("ok", true).put("via", "android"))
             }
 
@@ -479,7 +485,10 @@ class XbBridge(
         synchronized(this) {
             if (injectedDocId == documentKey) return
             injectedDocId = documentKey
+            appInjected = false
         }
+        appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        appFallbackRunnable = null
 
         val appSource = try {
             assetText("app.js")
@@ -495,22 +504,59 @@ class XbBridge(
             appSource.contains(".xb-fab-ring")
         Log.i(
             TAG,
-            "STAGE js:app ${appSource.toByteArray(Charsets.UTF_8).size} bytes, " +
-                "design=${if (newDesign) "NEW" else "OLD"}"
+            "STAGE js:app-asset ${appSource.toByteArray(Charsets.UTF_8).size} bytes, " +
+                "design=${if (newDesign) "NEW" else "OLD"} (app.js deferred to play gate)"
         )
         Log.i(TAG, "injecting tool (document $documentKey)")
 
         // Seed the default panel background first: app.js reads it
         // synchronously (xbLoadPanelBgSync) while building the panel.
         seedDefaultPanelBackground {
-            // Same order as on iOS: seed/stub are re-evaluated here (their
-            // guards make this a no-op when document-start already ran them,
-            // and a rescue when it did not — stub must be in place before
-            // boot/app so the auth token is captured and forwarded).
-            // app.js itself is deferred inside runScripts until the document
-            // is complete (plus grace), see waitForPageComplete.
-            runScripts(listOf("seed.js", "stub.js", "authsniff", "boot.js", "app.js"), 0)
+            // Order matters: boot.js BEFORE authsniff, so boot's message
+            // listener exists when the sniffer posts __xbNeedCore (posting
+            // first was why the earlier gate version never fired). app.js is
+            // deliberately NOT in this chain: parsing its 10 MB on the login
+            // page starves Unity's wasm heap at the plaza-load peak
+            // (abort("OOM")). boot.js asks for the heavy core via
+            // xb:injectMain after its play/auth gate — see injectApp().
+            runScripts(listOf("seed.js", "stub.js", "boot.js", "authsniff"), 0)
         }
+
+        // Safety net: if boot's gate never fires (e.g. restored session with
+        // no loading text), inject app.js after 90 s anyway.
+        val fallback = Runnable {
+            if (!appInjected) {
+                Log.i(TAG, "play gate timeout — injecting app.js via fallback")
+                injectApp()
+            }
+        }
+        appFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, 90_000)
+    }
+
+    /**
+     * Injects app.js (once per document) after boot.js's play/auth gate
+     * fired (xb:injectMain). Delayed by a few seconds past the gate: at that
+     * moment Unity is loading the plaza scene (wasm heap peak), and parsing
+     * 10 MB of tool JS into the same renderer can abort it with
+     * abort("OOM"). boot.js re-delivers its payload to the late core when it
+     * announces itself (__xbNeedBoot), so the delay is safe for the handshake.
+     */
+    fun injectApp() {
+        synchronized(this) {
+            if (appInjected) return
+            appInjected = true
+        }
+        appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        appFallbackRunnable = null
+        Log.i(TAG, "STAGE inject:app scheduled (play gate fired)")
+        mainHandler.postDelayed({
+            seedDefaultPanelBackground {
+                waitForPageComplete(0) {
+                    evaluateScript("app.js") {}
+                }
+            }
+        }, 8000)
     }
 
     private fun runScripts(scripts: List<String>, index: Int) {

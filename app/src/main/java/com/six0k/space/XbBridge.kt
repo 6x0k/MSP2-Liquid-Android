@@ -466,16 +466,48 @@ class XbBridge(
             return
         }
         val name = scripts[index]
+        if (name == "app.js") {
+            // app.js is ~10 MB of JS (incl. embedded greeting-icon data URIs).
+            // Parsing it while Unity is still growing its wasm heap can tip a
+            // memory-constrained renderer into abort("OOM") /
+            // abortOnCannotGrowMemory. seed/stub/boot already ran (token
+            // capture and the play-gate live in boot.js, and boot re-delivers
+            // its payload when the late core asks via __xbNeedBoot), so defer
+            // ONLY app.js until the document is complete.
+            waitForPageComplete(0) {
+                evaluateScript(name) { runScripts(scripts, index + 1) }
+            }
+            return
+        }
+        evaluateScript(name) { runScripts(scripts, index + 1) }
+    }
+
+    private fun evaluateScript(name: String, next: () -> Unit) {
         val source = try {
             assetText(name)
         } catch (e: Exception) {
             Log.e(TAG, "$name missing, skipping", e)
-            runScripts(scripts, index + 1)
+            next()
             return
         }
         evaluate(source) { _ ->
             Log.i(TAG, "STAGE js $name ok (${source.length} chars)")
-            runScripts(scripts, index + 1)
+            next()
+        }
+    }
+
+    /** Polls document.readyState until complete (max ~12 s), then proceeds. */
+    private fun waitForPageComplete(attempt: Int, done: () -> Unit) {
+        evaluate("document.readyState") { raw ->
+            val state = parseJsString(raw)
+            if (state == "complete" || attempt >= 24) {
+                if (attempt >= 24 && state != "complete") {
+                    Log.i(TAG, "page still loading after polling — injecting app.js anyway")
+                }
+                done()
+            } else {
+                mainHandler.postDelayed({ waitForPageComplete(attempt + 1, done) }, 500)
+            }
         }
     }
 

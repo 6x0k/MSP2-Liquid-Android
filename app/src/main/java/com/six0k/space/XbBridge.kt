@@ -57,6 +57,13 @@ class XbBridge(
     private var wakeRunnable: Runnable? = null
     private var appFallbackRunnable: Runnable? = null
 
+    /** Last token reported by the auth sniffer (value never logged). */
+    @Volatile
+    private var capturedAt: String? = null
+
+    @Volatile
+    private var capturedRt: String = ""
+
     /**
      * Android-only auth capture (not part of the shared web scripts):
      * stub.js only sniffs Bearer tokens on fetch() and the login token
@@ -77,11 +84,27 @@ class XbBridge(
             at=String(at||'').trim().replace(/^Bearer\s+/i,'');
             if(!at||at.length<20)return;
             var cur=null;try{cur=JSON.parse(sessionStorage.getItem('__xb_sess')||'null');}catch(e){}
-            if(cur&&cur.at===at)return;
-            var payload={at:at,rt:(cur&&cur.rt)||'',ts:Date.now()};
-            sessionStorage.setItem('__xb_sess',JSON.stringify(payload));
-            window.postMessage({__xbAuth:1,at:payload.at,rt:payload.rt},'*');
-            if(!window.__xbMain)window.postMessage({__xbNeedCore:1,why:'auth-sniff'},'*');
+            var changed=!cur||cur.at!==at;
+            var rt=(cur&&cur.rt)||'';
+            if(changed){
+              sessionStorage.setItem('__xb_sess',JSON.stringify({at:at,rt:rt,ts:Date.now()}));
+              // Hand the token to the native side as well: app.js deletes
+              // __xb_sess on startup and only accepts LIVE __xbAuth messages,
+              // so a token captured before app.js loaded must be replayed
+              // by native right after the core evaluated (see replayToken).
+              try{window.webkit.messageHandlers.xbBridge.postMessage({kind:'auth',at:at,rt:rt});}catch(e){}
+            }
+            if(window.__xbMain){
+              // Core is live: deliver once per token value. Later XHR captures
+              // of the same token stay silent (no message spam).
+              if(window.__xbAuthPostedFor!==at){
+                window.__xbAuthPostedFor=at;
+                window.postMessage({__xbAuth:1,at:at,rt:rt},'*');
+              }
+            }else{
+              window.postMessage({__xbAuth:1,at:at,rt:rt},'*');
+              window.postMessage({__xbNeedCore:1,why:'auth-sniff'},'*');
+            }
           }catch(e){}
         }
         try{
@@ -263,6 +286,18 @@ class XbBridge(
         when (body.optString("kind")) {
             "inject" -> injectTool(body.optString("docId").ifEmpty { "(native)" })
             "log" -> Log.i(TAG, "JS: " + body.optString("text"))
+            "auth" -> {
+                // Token reported by the auth sniffer. Store it (memory only,
+                // never logged by value) so it can be replayed into the page
+                // right after app.js evaluated — the core deletes __xb_sess
+                // on startup and only accepts live __xbAuth messages.
+                val at = body.optString("at")
+                if (at.length >= 20 && at != capturedAt) {
+                    capturedAt = at
+                    capturedRt = body.optString("rt")
+                    Log.i(TAG, "STAGE auth:captured len=${at.length}")
+                }
+            }
             "sendMessage" -> {
                 val msgId = body.optString("id")
                 val msg = body.optJSONObject("msg") ?: JSONObject()
@@ -486,6 +521,8 @@ class XbBridge(
             if (injectedDocId == documentKey) return
             injectedDocId = documentKey
             appInjected = false
+            capturedAt = null
+            capturedRt = ""
         }
         appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         appFallbackRunnable = null
@@ -553,10 +590,29 @@ class XbBridge(
         mainHandler.postDelayed({
             seedDefaultPanelBackground {
                 waitForPageComplete(0) {
-                    evaluateScript("app.js") {}
+                    evaluateScript("app.js") {
+                        // app.js deleted __xb_sess during its startup and only
+                        // listens for live __xbAuth messages now — replay the
+                        // token the sniffer captured earlier (or nothing, if
+                        // the next XHR capture will deliver it via __xbMain).
+                        replayCapturedToken()
+                    }
                 }
             }
         }, 8000)
+    }
+
+    /** Re-delivers the sniffed token to the freshly loaded core (if any). */
+    private fun replayCapturedToken() {
+        val at = capturedAt
+        if (at.isNullOrEmpty()) {
+            Log.i(TAG, "STAGE auth:replay none (no token captured yet)")
+            return
+        }
+        val js = "window.postMessage({__xbAuth:1,at:" + JSONObject.quote(at) +
+            ",rt:" + JSONObject.quote(capturedRt) + "},'*');"
+        evaluate(js)
+        Log.i(TAG, "STAGE auth:replay sent len=${at.length}")
     }
 
     private fun runScripts(scripts: List<String>, index: Int) {

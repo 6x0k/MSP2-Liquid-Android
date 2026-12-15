@@ -138,7 +138,7 @@ class XbBridge(
           function scan(store){
             for(var i=0;i<store.length&&!found;i++){
               var k=store.key(i),v=store.getItem(k);
-              if(!v||/__xb/.test(k))continue;
+              if(!v||/__xb/.test(k)||/waf/i.test(k))continue;
               try{dig(JSON.parse(v),0);}catch(e){}
               if(!found&&/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
               if(!found&&/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\s\"'{}]/.test(v))found=v;
@@ -319,7 +319,7 @@ class XbBridge(
                     // token to any sniffable channel, but the core can use the
                     // still-valid captured one (and its refresh token).
                     try {
-                        activity.getSharedPreferences("xb_auth", Context.MODE_PRIVATE)
+                        activity.getSharedPreferences("xb_auth_v2", Context.MODE_PRIVATE)
                             .edit()
                             .putString("at", at)
                             .putString("rt", capturedRt)
@@ -556,7 +556,7 @@ class XbBridge(
             // Preload the persisted token from an earlier capture (if any):
             // restored-session loads may expose no sniffable token at all.
             try {
-                val prefs = activity.getSharedPreferences("xb_auth", Context.MODE_PRIVATE)
+                val prefs = activity.getSharedPreferences("xb_auth_v2", Context.MODE_PRIVATE)
                 capturedAt = prefs.getString("at", null)
                 capturedRt = prefs.getString("rt", "") ?: ""
             } catch (e: Exception) {
@@ -713,7 +713,7 @@ class XbBridge(
             "}" +
             "}" +
             "function scan(s,storeName){for(var i=0;i<s.length;i++){var k=s.key(i),v=s.getItem(k);" +
-            "if(!v||/__xb/.test(k))continue;" +
+            "if(!v||/__xb/.test(k)||/waf/i.test(k))continue;" +
             "var src=storeName+':'+k;" +
             "try{dig(JSON.parse(v),0,src);}catch(e){}" +
             "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)consider(v,src,'');" +

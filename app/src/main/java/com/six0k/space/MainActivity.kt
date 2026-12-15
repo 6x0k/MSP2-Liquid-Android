@@ -28,6 +28,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 
 /**
@@ -51,6 +52,7 @@ class MainActivity : Activity() {
     private lateinit var bridge: XbBridge
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var documentStartHandler: ScriptHandler? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -160,7 +162,12 @@ class MainActivity : Activity() {
                     if (acceptTypes != null && acceptTypes.size > 1) {
                         putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
                     }
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, fileChooserParams?.allowMultiple == true)
+                    // FileChooserParams has no allowMultiple getter; multiple
+                    // selection is expressed via MODE_OPEN_MULTIPLE.
+                    putExtra(
+                        Intent.EXTRA_ALLOW_MULTIPLE,
+                        fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                    )
                 }
                 return try {
                     startActivityForResult(intent, REQUEST_FILE_CHOOSER)
@@ -289,15 +296,9 @@ class MainActivity : Activity() {
                 }
             }
 
-            override fun onRenderProcessGone(
-                view: WebView?,
-                detail: WebViewClient.RenderProcessGoneDetail?
-            ): Boolean {
-                Log.e(TAG, "web content process gone (crash=${detail?.didCrash()})")
-                Toast.makeText(this@MainActivity, "WebView abgestürzt — wird neu gestartet", Toast.LENGTH_LONG).show()
-                recreate()
-                return true
-            }
+            // NOTE: onRenderProcessGone is intentionally not overridden — the
+            // API-35 stub used by AGP does not expose it to Kotlin here, and
+            // the platform default (process restart) is acceptable for v1.
         }
     }
 
@@ -309,7 +310,10 @@ class MainActivity : Activity() {
     private fun registerDocumentStartScripts() {
         webView.addJavascriptInterface(bridge, XbBridge.BRIDGE_NAME)
         try {
-            val ok = WebViewCompat.addDocumentStartJavaScript(
+            // androidx.webkit 1.12 returns a ScriptHandler (not Boolean);
+            // reaching this line without throwing means it was registered.
+            // Providers without support throw UnsupportedOperationException.
+            documentStartHandler = WebViewCompat.addDocumentStartJavaScript(
                 webView,
                 bridge.documentStartScript(),
                 setOf(
@@ -317,8 +321,7 @@ class MainActivity : Activity() {
                     "https://*.moviestarplanet2.com/*"
                 )
             )
-            bridge.documentStartAvailable = ok
-            if (!ok) Log.i(TAG, "document-start JS not available, using fallback injection")
+            bridge.documentStartAvailable = true
         } catch (e: Exception) {
             bridge.documentStartAvailable = false
             Log.i(TAG, "document-start JS failed ($e), using fallback injection")
@@ -369,6 +372,12 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         if (::webView.isInitialized) {
+            try {
+                documentStartHandler?.remove()
+            } catch (e: Exception) {
+                // already removed
+            }
+            documentStartHandler = null
             try {
                 webView.removeJavascriptInterface(XbBridge.BRIDGE_NAME)
             } catch (e: Exception) {

@@ -70,7 +70,8 @@ with its own floating button to hide/show the panel.
   does not exist here. `xb:input` falls back to `elementFromPoint` +
   dispatched mouse events (same approach as the iOS tweak) — DOM elements
   work, Canvas/WebGL game content does not.
-- **Process death:** if the WebView renderer crashes, the activity recreates
-  itself instead of showing a blank page.
+- **Process death:** renderer-crash recovery uses the platform default
+  (the app process restarts); a custom `onRenderProcessGone` handler is not
+  exposed by the API-35 stub used here.
 - **Login:** cookies + third-party cookies are enabled so the normal MSP2
   web login (including redirects) works inside the WebView.

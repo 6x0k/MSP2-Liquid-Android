@@ -336,7 +336,7 @@ class XbBridge(
                 val type = msg.optString("type")
                 synchronized(this) {
                     messageCount += 1
-                    if (messageCount <= 60) Log.i(TAG, "STAGE bridge:msg #$messageCount $type")
+                    if (messageCount <= 15) Log.i(TAG, "STAGE bridge:msg #$messageCount $type")
                 }
                 val reply = { result: JSONObject -> resolve(msgId, result) }
                 try {
@@ -663,30 +663,68 @@ class XbBridge(
         // harvest IndexedDB asynchronously (bounded), posting __xbAuth and
         // reporting back to native as soon as a candidate shows up.
         val js = "(function(){try{" +
-            "var at=null,rt='';" +
+            // Stop only on the core's real acceptance signal: an() sets
+            // __xbTokenSrc="runtime" after it decoded a token carrying a
+            // profile id. (Plain truthiness is useless — the listener sets
+            // "net" on ANY window message, incl. boot envelopes.)
+            "if(window.__xbTokenSrc==='runtime')return 'already';" +
+            // Collect ALL candidates first (native literal first, then web
+            // storage, then IndexedDB), score them like the core's an()
+            // does (JWT with profileId/pid/sub claim, not expired), and post
+            // the best one. The first token-shaped string in storage is
+            // often a refresh token, an expired access token or an analytics
+            // id — posting that one leaves the panel OFFLINE forever.
+            // Diagnostics log claim NAMES + lengths only, never values.
+            "var cands=[];" +
             "function npay(m){try{window.webkit.messageHandlers.xbBridge.postMessage(m);}catch(e){}}" +
-            "function dig(v,depth){" +
-            "if(!v||depth>3||at)return;" +
+            "function consider(t,src,rtv){" +
+            "try{" +
+            "t=String(t||'').trim().replace(/^Bearer\\s+/i,'');" +
+            "if(!t||t.length<20)return;" +
+            "for(var i=0;i<cands.length;i++)if(cands[i].t===t)return;" +
+            "var c={t:t,src:src,rt:rtv||'',jwt:false,id:false,expOk:true,claims:''};" +
+            "var parts=t.split('.');" +
+            "if(parts.length>=2){" +
+            "try{" +
+            "var b=parts[1].replace(/-/g,'+').replace(/_/g,'/');" +
+            "while(b.length%4)b+='=';" +
+            "var j=JSON.parse(atob(b));" +
+            "c.jwt=true;c.claims=Object.keys(j).join(',');" +
+            "c.id=!!(j.profileId||j.ProfileId||j.pid||j.profile_id||j.sub);" +
+            "if(j.exp)c.expOk=(j.exp*1000>=Date.now()-8000);" +
+            "}catch(e){}" +
+            "}" +
+            "cands.push(c);" +
+            "}catch(e){}" +
+            "}" +
+            "function dig(v,depth,srcKey){" +
+            "if(!v||depth>3)return;" +
             "if(typeof v==='string'){" +
-            "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;" +
+            "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)consider(v,srcKey,'');" +
             "return;}" +
             "if(typeof v==='object'){" +
-            "for(var k in v){if(at)break;" +
+            "for(var k in v){" +
             "var lk=String(k).toLowerCase();" +
             "if(lk==='access_token'||lk==='accesstoken'||lk==='token'||lk==='jwt'){" +
             "var t=v[k];" +
-            "if(typeof t==='string'&&t.length>20){at=t;var r=v.refresh_token||v.refreshToken;if(typeof r==='string')rt=r;}}" +
-            "dig(v[k],depth+1);}}" +
+            "if(typeof t==='string'&&t.length>20){var r=v.refresh_token||v.refreshToken;consider(t,srcKey,typeof r==='string'?r:'');}}" +
+            "dig(v[k],depth+1,srcKey);" +
             "}" +
-            "function scan(s){for(var i=0;i<s.length&&!at;i++){var k=s.key(i),v=s.getItem(k);" +
+            "}" +
+            "}" +
+            "function scan(s,storeName){for(var i=0;i<s.length;i++){var k=s.key(i),v=s.getItem(k);" +
             "if(!v||/__xb/.test(k))continue;" +
-            "try{dig(JSON.parse(v),0);}catch(e){}" +
-            "if(!at&&/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;" +
-            "if(!at&&/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\\s\"'{}]/.test(v))at=v;}}" +
-            "try{scan(localStorage);}catch(e){}" +
-            "try{if(!at)scan(sessionStorage);}catch(e){}" +
-            "if(!at){at=" + atLiteral + ";rt=" + rtLiteral + ";}" +
-            "if(!at){" +
+            "var src=storeName+':'+k;" +
+            "try{dig(JSON.parse(v),0,src);}catch(e){}" +
+            "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)consider(v,src,'');" +
+            "if(/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\\s\"'{}]/.test(v))consider(v,src,'');}}" +
+            "consider(" + atLiteral + ",'native'," + rtLiteral + ");" +
+            "try{scan(localStorage,'ls');}catch(e){}" +
+            "try{scan(sessionStorage,'ss');}catch(e){}" +
+            "function pick(pred){for(var i=0;i<cands.length;i++)if(pred(cands[i]))return cands[i];return null;}" +
+            "var chosen=pick(function(c){return c.jwt&&c.id&&c.expOk;})||pick(function(c){return c.jwt&&c.id;})||pick(function(c){return c.jwt;})||cands[0]||null;" +
+            "try{npay({kind:'log',text:'AUTHCANDS '+cands.map(function(c){return c.src+'|len'+c.t.length+'|jwt='+c.jwt+'|id='+c.id+'|expOk='+c.expOk+'|claims=['+c.claims+']';}).join(' ; ')});}catch(e){}" +
+            "if(!chosen){" +
             "try{npay({kind:'log',text:'STORAGE ls=['+Object.keys(localStorage).join(',')+'] ss=['+Object.keys(sessionStorage).join(',')+']'});}catch(e){}" +
             "try{" +
             "if(window.indexedDB&&indexedDB.databases){" +
@@ -707,12 +745,13 @@ class XbBridge(
             "var cur=tx.objectStore(sn).openCursor();var cnt=0;" +
             "cur.onsuccess=function(ev){" +
             "var c=ev.target.result;if(!c||cnt++>200)return;" +
-            "dig(c.value,0);" +
-            "if(at){" +
-            "npay({kind:'auth',at:at,rt:rt});" +
-            "window.__xbAuthPostedFor=at;" +
-            "window.postMessage({__xbAuth:1,at:at,rt:rt},'*');" +
-            "npay({kind:'log',text:'IDB token found in '+sn});" +
+            "dig(c.value,0,'idb:'+sn);" +
+            "var pc=pick(function(x){return x.jwt&&x.id&&x.expOk;});" +
+            "if(pc){" +
+            "npay({kind:'auth',at:pc.t,rt:pc.rt});" +
+            "window.__xbAuthPostedFor=pc.t;" +
+            "window.postMessage({__xbAuth:1,at:pc.t,rt:pc.rt},'*');" +
+            "npay({kind:'log',text:'IDB token found in '+sn+' src='+pc.src});" +
             "}" +
             "try{c.continue();}catch(e){}" +
             "};" +
@@ -727,9 +766,10 @@ class XbBridge(
             "}catch(e){}" +
             "return 'none-idb';" +
             "}" +
-            "window.__xbAuthPostedFor=at;" +
-            "window.postMessage({__xbAuth:1,at:at,rt:rt},'*');" +
-            "return 'sent';" +
+            "window.__xbAuthPostedFor=chosen.t;" +
+            "window.postMessage({__xbAuth:1,at:chosen.t,rt:chosen.rt},'*');" +
+            "npay({kind:'auth',at:chosen.t,rt:chosen.rt});" +
+            "return 'sent:'+chosen.src;" +
             "}catch(e){return 'err';}})()"
         evaluate(js) { raw ->
             Log.i(TAG, "STAGE auth:replay ${parseJsString(raw) ?: "unknown"}")

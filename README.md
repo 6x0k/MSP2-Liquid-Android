@@ -2,7 +2,7 @@
   <img src="githubimage.png" alt="MSP2 LIQUID" width="920">
 </p>
 
-<h1 align="center">MSP2 LIQUID</h1>
+<h1 align="center">MSP2 LIQUID ANDROID</h1>
 
 <p align="center">
   <strong>Profile tools, pets, homes, quests, bots, signatures, fake shop items, online presence, live chat helpers and event collectors — everything in one Android app for MovieStarPlanet 2.</strong>

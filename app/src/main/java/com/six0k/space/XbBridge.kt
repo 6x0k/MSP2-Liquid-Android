@@ -50,12 +50,58 @@ class XbBridge(
     @Volatile
     private var injectedDocId: String? = null
 
-    /** True once app.js was handed to the page for the current document. */
-    @Volatile
-    private var appInjected: Boolean = false
-
     private var wakeRunnable: Runnable? = null
-    private var appFallbackRunnable: Runnable? = null
+
+    /**
+     * Android-only auth capture (not part of the shared web scripts):
+     * stub.js only sniffs Bearer tokens on fetch() and the login token
+     * response. The game API runs on XHR, so on loads where the stub missed
+     * the login fetch (document-start timing race on Android) the token was
+     * never captured and the panel stayed OFFLINE — except on the lucky
+     * load where the stub won the race and __xb_sess persisted.
+     * This sniffer hooks XHR setRequestHeader (same sessionStorage payload
+     * + __xbAuth/__xbNeedCore posts as stub.js) and also harvests an already
+     * persisted token from web storage. Installed natively before boot.js,
+     * i.e. before the game's API calls happen.
+     */
+    private val authSniffJs = """
+        (function(){try{
+        if(window.__xbAuthSniff)return;window.__xbAuthSniff=1;
+        function save(at){
+          try{
+            at=String(at||'').trim().replace(/^Bearer\s+/i,'');
+            if(!at||at.length<20)return;
+            var cur=null;try{cur=JSON.parse(sessionStorage.getItem('__xb_sess')||'null');}catch(e){}
+            if(cur&&cur.at===at)return;
+            var payload={at:at,rt:(cur&&cur.rt)||'',ts:Date.now()};
+            sessionStorage.setItem('__xb_sess',JSON.stringify(payload));
+            window.postMessage({__xbAuth:1,at:payload.at,rt:payload.rt},'*');
+            if(!window.__xbMain)window.postMessage({__xbNeedCore:1,why:'auth-sniff'},'*');
+          }catch(e){}
+        }
+        try{
+          var origSet=XMLHttpRequest.prototype.setRequestHeader;
+          XMLHttpRequest.prototype.setRequestHeader=function(h,v){
+            try{if(h&&String(h).toLowerCase()==='authorization'&&v&&/^Bearer\s+/i.test(String(v)))save(v);}catch(e){}
+            return origSet.apply(this,arguments);
+          };
+        }catch(e){}
+        try{
+          var found=null;
+          function scan(store){
+            for(var i=0;i<store.length&&!found;i++){
+              var k=store.key(i),v=store.getItem(k);
+              if(!v||/__xb/.test(k))continue;
+              try{var j=JSON.parse(v);var at=j&&(j.access_token||j.accessToken||j.token);
+                if(at&&String(at).length>20){found=String(at);break;}}catch(e){}
+              if(/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40){found=v;break;}
+            }
+          }
+          scan(localStorage);if(!found)scan(sessionStorage);
+          if(found)save(found);
+        }catch(e){}
+        }catch(e){}})();
+    """.trimIndent()
 
     @Volatile
     private var messageCount: Int = 0
@@ -314,8 +360,7 @@ class XbBridge(
             }
 
             "xb:injectMain" -> {
-                // boot.js play/auth gate fired: now (and only now) app.js.
-                injectApp()
+                injectTool("(native)")
                 reply(JSONObject().put("ok", true).put("via", "android"))
             }
 
@@ -434,10 +479,7 @@ class XbBridge(
         synchronized(this) {
             if (injectedDocId == documentKey) return
             injectedDocId = documentKey
-            appInjected = false
         }
-        appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        appFallbackRunnable = null
 
         val appSource = try {
             assetText("app.js")
@@ -453,59 +495,22 @@ class XbBridge(
             appSource.contains(".xb-fab-ring")
         Log.i(
             TAG,
-            "STAGE js:app-asset ${appSource.toByteArray(Charsets.UTF_8).size} bytes, " +
-                "design=${if (newDesign) "NEW" else "OLD"} (app.js deferred to play gate)"
+            "STAGE js:app ${appSource.toByteArray(Charsets.UTF_8).size} bytes, " +
+                "design=${if (newDesign) "NEW" else "OLD"}"
         )
         Log.i(TAG, "injecting tool (document $documentKey)")
 
         // Seed the default panel background first: app.js reads it
         // synchronously (xbLoadPanelBgSync) while building the panel.
         seedDefaultPanelBackground {
-            // Deliberately NO app.js here (unlike iOS): boot.js owns the
-            // play/auth gate and asks for the heavy core via xb:injectMain
-            // (see injectApp). Parsing the 10 MB app.js on the login page —
-            // while Unity is about to grow its wasm heap for the plaza
-            // scene — OOMs constrained Android renderers. seed/stub are
-            // re-evaluated here (guards make them no-ops when document-start
-            // already ran them; stub must be in place for token capture).
-            runScripts(listOf("seed.js", "stub.js", "boot.js"), 0)
+            // Same order as on iOS: seed/stub are re-evaluated here (their
+            // guards make this a no-op when document-start already ran them,
+            // and a rescue when it did not — stub must be in place before
+            // boot/app so the auth token is captured and forwarded).
+            // app.js itself is deferred inside runScripts until the document
+            // is complete (plus grace), see waitForPageComplete.
+            runScripts(listOf("seed.js", "stub.js", "authsniff", "boot.js", "app.js"), 0)
         }
-
-        // Safety net: if boot's gate never fires (e.g. restored session with
-        // no loading text), inject app.js after 90 s anyway.
-        val fallback = Runnable {
-            if (!appInjected) {
-                Log.i(TAG, "play gate timeout — injecting app.js via fallback")
-                injectApp()
-            }
-        }
-        appFallbackRunnable = fallback
-        mainHandler.postDelayed(fallback, 90_000)
-    }
-
-    /**
-     * Injects app.js (once per document) after boot.js's play/auth gate
-     * fired (xb:injectMain). Delayed by a few seconds past the gate: at that
-     * moment Unity is loading the plaza scene (wasm heap peak), and parsing
-     * 10 MB of tool JS into the same renderer can abort it with
-     * abort("OOM"). boot.js re-delivers its payload to the late core when it
-     * announces itself (__xbNeedBoot), so the delay is safe for the handshake.
-     */
-    fun injectApp() {
-        synchronized(this) {
-            if (appInjected) return
-            appInjected = true
-        }
-        appFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        appFallbackRunnable = null
-        Log.i(TAG, "STAGE inject:app scheduled (play gate fired)")
-        mainHandler.postDelayed({
-            seedDefaultPanelBackground {
-                waitForPageComplete(0) {
-                    evaluateScript("app.js") {}
-                }
-            }
-        }, 8000)
     }
 
     private fun runScripts(scripts: List<String>, index: Int) {
@@ -514,6 +519,13 @@ class XbBridge(
             return
         }
         val name = scripts[index]
+        if (name == "authsniff") {
+            evaluate(authSniffJs) { _ ->
+                Log.i(TAG, "STAGE js authsniff ok")
+                runScripts(scripts, index + 1)
+            }
+            return
+        }
         if (name == "app.js") {
             // app.js is ~10 MB of JS (incl. embedded greeting-icon data URIs).
             // Parsing it while Unity is still growing its wasm heap can tip a

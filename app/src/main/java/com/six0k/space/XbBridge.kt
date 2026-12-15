@@ -117,13 +117,30 @@ class XbBridge(
         }catch(e){}
         try{
           var found=null;
+          function dig(v,depth){
+            if(!v||depth>3||found)return;
+            if(typeof v==='string'){
+              if(/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
+              return;
+            }
+            if(typeof v==='object'){
+              for(var k in v){
+                if(found)break;
+                var lk=String(k).toLowerCase();
+                if(lk==='access_token'||lk==='accesstoken'||lk==='token'||lk==='jwt'){
+                  var t=v[k];
+                  if(typeof t==='string'&&t.length>20){found=t;break;}
+                }
+                dig(v[k],depth+1);
+              }
+            }
+          }
           function scan(store){
             for(var i=0;i<store.length&&!found;i++){
               var k=store.key(i),v=store.getItem(k);
               if(!v||/__xb/.test(k))continue;
-              try{var j=JSON.parse(v);var at=j&&(j.access_token||j.accessToken||j.token);
-                if(at&&String(at).length>20){found=String(at);break;}}catch(e){}
-              if(/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40){found=v;break;}
+              try{dig(JSON.parse(v),0);}catch(e){}
+              if(!found&&/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
             }
           }
           scan(localStorage);if(!found)scan(sessionStorage);
@@ -606,26 +623,41 @@ class XbBridge(
      * Re-delivers the captured token to the freshly loaded core. app.js
      * deletes __xb_sess on startup and only accepts live __xbAuth messages,
      * and the replay races the core's listener registration, so it runs a
-     * few times (0 s / 4 s / 12 s) and stops once the core reports a token
-     * source (__xbTokenSrc). The replay script also scans web storage
-     * itself (the sniff-time scan ran before login, when nothing was
-     * stored yet), and cookies are harvested natively as a last resort.
+     * few times (0 s / 4 s / 12 s / 30 s). NOTE: __xbTokenSrc cannot be used
+     * as a stop signal — the core sets it on ANY window message (boot
+     * envelopes included), which is why an earlier version's replay always
+     * short-circuited to "already" and never delivered anything. The replay
+     * script scans web storage itself (deeply, incl. nested JSON) — the
+     * sniff-time scan ran before login, when nothing was stored yet — and
+     * falls back to the natively captured/cookie token.
      */
     private fun replayCapturedToken() {
         if (capturedAt.isNullOrEmpty()) harvestCookieToken()
         val atLiteral = capturedAt?.let { JSONObject.quote(it) } ?: "null"
         val rtLiteral = JSONObject.quote(capturedRt)
         val js = "(function(){try{" +
-            "if(window.__xbTokenSrc)return 'already';" +
-            "var at=" + atLiteral + ",rt=" + rtLiteral + ";" +
+            "var at=null,rt='';" +
             "if(!at){" +
+            "function dig(v,depth){" +
+            "if(!v||depth>3||at)return;" +
+            "if(typeof v==='string'){" +
+            "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;" +
+            "return;}" +
+            "if(typeof v==='object'){" +
+            "for(var k in v){if(at)break;" +
+            "var lk=String(k).toLowerCase();" +
+            "if(lk==='access_token'||lk==='accesstoken'||lk==='token'||lk==='jwt'){" +
+            "var t=v[k];" +
+            "if(typeof t==='string'&&t.length>20){at=t;var r=v.refresh_token||v.refreshToken;if(typeof r==='string')rt=r;}}" +
+            "dig(v[k],depth+1);}}" +
+            "}" +
             "function scan(s){for(var i=0;i<s.length&&!at;i++){var k=s.key(i),v=s.getItem(k);" +
             "if(!v||/__xb/.test(k))continue;" +
-            "try{var j=JSON.parse(v);var t=j&&(j.access_token||j.accessToken||j.token);" +
-            "if(t&&String(t).length>20){at=String(t);rt=String(j.refresh_token||j.refreshToken||'');}}catch(e){}" +
+            "try{dig(JSON.parse(v),0);}catch(e){}" +
             "if(!at&&/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)at=v;}}" +
             "try{scan(localStorage);}catch(e){}" +
             "try{if(!at)scan(sessionStorage);}catch(e){}" +
+            "if(!at){at=" + atLiteral + ";rt=" + rtLiteral + ";}" +
             "}" +
             "if(!at)return 'none';" +
             "window.__xbAuthPostedFor=at;" +
@@ -641,6 +673,7 @@ class XbBridge(
         replayCapturedToken()
         mainHandler.postDelayed({ replayCapturedToken() }, 4000)
         mainHandler.postDelayed({ replayCapturedToken() }, 12000)
+        mainHandler.postDelayed({ replayCapturedToken() }, 30000)
     }
 
     /**
@@ -668,10 +701,16 @@ class XbBridge(
                     val name = part.substring(0, eq).trim()
                     val value = part.substring(eq + 1).trim()
                     names.add(name)
-                    val tokenNamed = name.contains("token", true) ||
-                        name.contains("auth", true) ||
-                        name.contains("jwt", true) ||
-                        name.contains("access", true)
+                    // Never mistake bot-protection/consent cookies for the
+                    // player token: on this site `aws-waf-token` is a
+                    // JWT-shaped WAF cookie and was harvested by mistake.
+                    val lowerName = name.lowercase()
+                    val tokenNamed = !lowerName.contains("waf") &&
+                        !lowerName.contains("cookie") &&
+                        (lowerName.contains("token", true) ||
+                            lowerName.contains("auth", true) ||
+                            lowerName.contains("jwt", true) ||
+                            lowerName.contains("access", true))
                     if (value.length > 40 && (tokenNamed || jwt.matches(value))) {
                         if (best == null || value.length > best.length) best = value
                     }

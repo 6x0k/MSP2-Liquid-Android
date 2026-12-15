@@ -18,6 +18,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -287,6 +288,32 @@ class MainActivity : Activity() {
                 if (injectEnabled) bridge.injectDocumentStartFallback(url)
             }
 
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                // The onPageStarted evaluate can still land in the OLD document
+                // (WebView starts the load before JS reaches the new one), which
+                // wipes bridge/xbhook/stub. Probe after commit and re-inject
+                // when the stub is gone — without it the login token is never
+                // sniffed and the panel stays OFFLINE.
+                if (injectEnabled) bridge.recheckInjection(url)
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                // Visibility for the auth flow: which endpoint does the game
+                // actually call? Only auth-ish URLs, only host+path, never
+                // headers, bodies or query values.
+                if (injectEnabled) {
+                    val u = request?.url?.toString()
+                    if (!u.isNullOrEmpty() && AUTH_URL_RE.containsMatchIn(u)) {
+                        Log.i(TAG, "net ${request.method} ${u.substringBefore('?').take(160)}")
+                    }
+                }
+                return null
+            }
+
             override fun onReceivedError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -423,6 +450,12 @@ class MainActivity : Activity() {
         private const val EXTRA_URL = "url"
         private const val EXTRA_NOINJECT = "noinject"
         private const val REQUEST_FILE_CHOOSER = 1001
+
+        /** Auth-related request URLs that are worth a single log line. */
+        private val AUTH_URL_RE = Regex(
+            "(?i)(loginidentity|connect/token|profileidentity|/logins|/auth|/session)",
+            RegexOption.IGNORE_CASE
+        )
 
         // Desktop Chrome UA: MSP2 then serves the full web client (where the
         // extension works) instead of a mobile/"get the app" page.

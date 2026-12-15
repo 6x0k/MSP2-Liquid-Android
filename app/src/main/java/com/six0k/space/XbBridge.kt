@@ -89,10 +89,14 @@ class XbBridge(
             var rt=(cur&&cur.rt)||'';
             if(changed){
               sessionStorage.setItem('__xb_sess',JSON.stringify({at:at,rt:rt,ts:Date.now()}));
-              // Hand the token to the native side as well: app.js deletes
-              // __xb_sess on startup and only accepts LIVE __xbAuth messages,
-              // so a token captured before app.js loaded must be replayed
-              // by native right after the core evaluated (see replayToken).
+            }
+            // Hand the token to the native side: app.js deletes __xb_sess on
+            // startup and only accepts LIVE __xbAuth messages, so a token
+            // captured before app.js loaded must be replayed by native right
+            // after the core evaluated (see replayCapturedToken). Guard on the
+            // value so repeated Bearer headers stay silent.
+            if(window.__xbAuthSentToNative!==at){
+              window.__xbAuthSentToNative=at;
               try{window.webkit.messageHandlers.xbBridge.postMessage({kind:'auth',at:at,rt:rt});}catch(e){}
             }
             if(window.__xbMain){
@@ -115,10 +119,39 @@ class XbBridge(
             return origSet.apply(this,arguments);
           };
         }catch(e){}
+        // stub.js announces every captured token as a window message
+        // ({__xbAuth:1,at:..}). On iOS app.js is already listening at that
+        // moment; on Android app.js loads later (play gate), so the message
+        // used to fall on the floor and the panel stayed OFFLINE even though
+        // the token HAD been sniffed. Forward those messages to native, which
+        // keeps the token and replays it once the core is live.
+        try{
+          window.addEventListener('message',function(ev){
+            try{
+              if(ev.source!==window)return;
+              var d=ev.data;
+              if(!d||typeof d!=='object'||!d.__xbAuth||!d.at)return;
+              var at=String(d.at||'').trim(),rt=String(d.rt||'');
+              if(at.length<20)return;
+              try{window.webkit.messageHandlers.xbBridge.postMessage({kind:'auth',at:at,rt:rt});}catch(e){}
+            }catch(e){}
+          });
+        }catch(e){}
         try{
           var found=null;
           function dig(v,depth){
             if(!v||depth>3||found)return;
+            if(typeof ArrayBuffer!=='undefined'&&v instanceof ArrayBuffer)v=new Uint8Array(v);
+            if(typeof Uint8Array!=='undefined'&&v instanceof Uint8Array){
+              if(v.byteLength<262144){
+                try{
+                  var s=new TextDecoder('utf-8').decode(v);
+                  var m=s.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+                  if(m)found=m[0];
+                }catch(e){}
+              }
+              return;
+            }
             if(typeof v==='string'){
               if(/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
               return;
@@ -138,7 +171,7 @@ class XbBridge(
           function scan(store){
             for(var i=0;i<store.length&&!found;i++){
               var k=store.key(i),v=store.getItem(k);
-              if(!v||/__xb/.test(k)||/waf/i.test(k))continue;
+              if(!v||/waf/i.test(k)||(/__xb/.test(k)&&k!=='__xb_sess'))continue;
               try{dig(JSON.parse(v),0);}catch(e){}
               if(!found&&/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(v)&&v.length>40)found=v;
               if(!found&&/token|auth|jwt|access|session/i.test(k)&&v.length>=20&&!/[\s\"'{}]/.test(v))found=v;
@@ -237,6 +270,21 @@ class XbBridge(
         evaluate(documentStartScript())
     }
 
+    fun recheckInjection(url: String?) {
+        if (!hostIsMsp(url)) return
+        evaluate(
+            "(function(){try{return (window.__xbStub?'yes':'no')+'|'+" +
+                "(window.__xbMain?'core':'-');}catch(e){return 'err';}})()"
+        ) { raw ->
+            val result = raw?.trim()?.trim('"') ?: ""
+            Log.i(TAG, "JS: page probe stub/core=$result ($url)")
+            if (!result.startsWith("yes")) {
+                Log.i(TAG, "bundle missing after commit — re-injecting")
+                evaluate(documentStartScript())
+            }
+        }
+    }
+
     fun hostIsMsp(url: String?): Boolean {
         if (url.isNullOrEmpty()) return false
         val host = try {
@@ -328,6 +376,9 @@ class XbBridge(
                         Log.e(TAG, "persist token failed", e)
                     }
                     Log.i(TAG, "STAGE auth:captured len=${at.length}")
+                    // The core is not loaded yet (play gate pending) — start it
+                    // now so the replay below has a listener to talk to.
+                    if (!appInjected) injectApp()
                 }
             }
             "sendMessage" -> {
@@ -699,6 +750,16 @@ class XbBridge(
             "}" +
             "function dig(v,depth,srcKey){" +
             "if(!v||depth>3)return;" +
+            "if(typeof ArrayBuffer!=='undefined'&&v instanceof ArrayBuffer)v=new Uint8Array(v);" +
+            "if(typeof Uint8Array!=='undefined'&&v instanceof Uint8Array){" +
+            "if(v.byteLength<262144){" +
+            "try{" +
+            "var s=new TextDecoder('utf-8').decode(v);" +
+            "var m=s.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);" +
+            "if(m)consider(m[0],srcKey,'');" +
+            "}catch(e){}" +
+            "}" +
+            "return;}" +
             "if(typeof v==='string'){" +
             "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)consider(v,srcKey,'');" +
             "return;}" +
@@ -713,7 +774,7 @@ class XbBridge(
             "}" +
             "}" +
             "function scan(s,storeName){for(var i=0;i<s.length;i++){var k=s.key(i),v=s.getItem(k);" +
-            "if(!v||/__xb/.test(k)||/waf/i.test(k))continue;" +
+            "if(!v||/waf/i.test(k)||(/__xb/.test(k)&&k!=='__xb_sess'))continue;" +
             "var src=storeName+':'+k;" +
             "try{dig(JSON.parse(v),0,src);}catch(e){}" +
             "if(/^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\./.test(v)&&v.length>40)consider(v,src,'');" +
@@ -737,7 +798,7 @@ class XbBridge(
             "rq.onsuccess=function(){" +
             "var db=rq.result;var stores=[];" +
             "try{stores=Array.prototype.slice.call(db.objectStoreNames);}catch(e){}" +
-            "var todo=stores.filter(function(n){return /auth|session|token|user|profile|login|player|unity/i.test(n);});" +
+            "var todo=stores.filter(function(n){return /auth|session|token|user|profile|login|player|unity|file_data/i.test(n);});" +
             "if(!todo.length&&stores.length<=3)todo=stores;" +
             "todo.forEach(function(sn){" +
             "try{" +
